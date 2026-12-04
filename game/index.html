@@ -13,26 +13,29 @@
     font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
   }
   body {
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
+    margin: 0;
+    overflow: hidden;
+    background: #04060f;
   }
   canvas {
     display: block;
-    width: 1280px;
-    height: 720px;
-    max-width: 96vw;
-    max-height: 86vh;
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
     background: #070b1a;
-    border: 1px solid rgba(150, 190, 255, 0.35);
   }
   .hint {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 8px;
+    margin: 0;
     font-size: 13px;
     color: #9fb2d8;
     text-align: center;
+    text-shadow: 0 1px 3px #04060f;
+    pointer-events: none;
   }
   .sr-only {
     position: absolute;
