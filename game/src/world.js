@@ -1,278 +1,261 @@
-// The game's rules and state, with no drawing and no browser in it: the ship and its drift,
-// the seven sites, the asteroid belt, fuel pods, scanning, mining, the discovery log and the
-// mission's win and loss. step() advances one fixed step and returns what happened as bit
-// flags, so the caller can react without the world knowing about screens or sound.
-
+// 纯规则与状态：飞船物理、扫描、采矿、日志、胜负。
+// 不含任何绘画与浏览器调用；Node 里也能直接跑自动驾驶验证。
 import {
-  ASTEROID_COOLDOWN, ASTEROID_COUNT, ASTEROID_ORE, DOCK_RANGE, DOCK_REFUEL, DOCK_REPAIR,
-  MISSION_TARGET, POD_COUNT, POD_FUEL, SCAN_RANGE, SCORE, SHIP, SITES, STAR_COUNT, WORLD,
+  WORLD_W, WORLD_H, STEP, SHIP_R, SHIP_ACCEL, SHIP_MAX_SPEED, DRIFT_DECAY,
+  THRUST_FUEL_PER_SEC, FUEL_MAX, HULL_MAX, ASTEROID_HIT_DAMAGE, HIT_GRACE,
+  SCAN_RANGE, DOCK_RANGE, DOCK_FUEL_PER_SEC, DOCK_REPAIR_PER_SEC,
+  MINE_RANGE_EXTRA, MINE_ORE, MINE_COOLDOWN, POD_PICKUP_RANGE, POD_FUEL,
+  POD_COUNT, ASTEROID_COUNT, ASTEROID_ORBIT_MIN, ASTEROID_ORBIT_MAX,
+  ASTEROID_SPEED_MIN, ASTEROID_SPEED_MAX, ASTEROID_R_MIN, ASTEROID_R_MAX,
+  SCORE_PER_RESOURCE, SCORE_PER_SITE, TIME_BONUS_BASE, SUN, SITES,
 } from './config.js';
+import { makeRng, range, rangeInt } from './random.js';
 
-export const EVENT_SCAN = 1;
-export const EVENT_MINE = 2;
-export const EVENT_POD = 4;
-export const EVENT_HIT = 8;
-export const EVENT_DOCK = 16;
-export const EVENT_WIN = 32;
-export const EVENT_OVER = 64;
+export { STEP };
 
-/** The sun the system turns around: scenery, drawn at the world's centre. */
-const SUN = { x: 1200, y: 750, radius: 92 };
-
-function distance(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
-
-function clock(seconds) {
-  const total = Math.floor(seconds);
-  const minutes = Math.floor(total / 60);
-  const rest = total % 60;
-  return `${minutes}:${rest < 10 ? '0' : ''}${rest}`;
-}
-
-export function createWorld(random) {
-  const ship = {
-    x: 0, y: 0, vx: 0, vy: 0, angle: -Math.PI / 2,
-    fuel: SHIP.fuelMax, hull: SHIP.hullMax, invulnerable: 0, thrusting: false,
+// 一颗小行星在太阳轨道上的实时位置
+export function asteroidPosition(asteroid) {
+  return {
+    x: SUN.x + asteroid.orbitR * Math.cos(asteroid.angle),
+    y: SUN.y + asteroid.orbitR * Math.sin(asteroid.angle),
   };
-  const sites = SITES.map((site) => ({ ...site, charted: false }));
+}
+
+// 新开一局：同一种子生成同一星系
+export function createWorld(seed) {
+  const rng = makeRng(seed);
   const asteroids = [];
-  for (let index = 0; index < ASTEROID_COUNT; index += 1) {
-    const angle = random() * Math.PI * 2;
-    const orbit = 380 + random() * 260;
-    const speed = 6 + random() * 14;
-    const vertices = [];
-    const points = 7 + Math.floor(random() * 4);
-    for (let p = 0; p < points; p += 1) vertices.push(0.7 + random() * 0.6);
+  for (let i = 0; i < ASTEROID_COUNT; i++) {
+    const orbitR = range(rng, ASTEROID_ORBIT_MIN, ASTEROID_ORBIT_MAX);
+    const radius = range(rng, ASTEROID_R_MIN, ASTEROID_R_MAX);
+    const verts = [];
+    const n = rangeInt(rng, 7, 10);
+    for (let v = 0; v < n; v++) verts.push(range(rng, 0.72, 1.12));
     asteroids.push({
-      x: SUN.x + Math.cos(angle) * orbit,
-      y: SUN.y + Math.sin(angle) * orbit,
-      vx: -Math.sin(angle) * speed,
-      vy: Math.cos(angle) * speed,
-      radius: 16 + random() * 16,
-      vertices,
+      orbitR,
+      angle: range(rng, 0, Math.PI * 2),
+      speed: range(rng, ASTEROID_SPEED_MIN, ASTEROID_SPEED_MAX),
+      r: radius,
+      verts,
+      spin: range(rng, -0.4, 0.4),
+      spinAngle: range(rng, 0, Math.PI * 2),
       cooldown: 0,
     });
   }
   const pods = [];
-  for (let index = 0; index < POD_COUNT; index += 1) {
+  for (let i = 0; i < POD_COUNT; i++) {
     pods.push({
-      x: 350 + random() * (WORLD.width - 700),
-      y: 220 + random() * (WORLD.height - 440),
+      x: range(rng, 140, WORLD_W - 140),
+      y: range(rng, 140, WORLD_H - 140),
+      phase: range(rng, 0, Math.PI * 2),
       taken: false,
-      phase: random() * Math.PI * 2,
     });
   }
-  const stars = [];
-  for (let layer = 0; layer < 2; layer += 1) {
-    for (let index = 0; index < STAR_COUNT; index += 1) {
-      stars.push({
-        x: random() * WORLD.width,
-        y: random() * WORLD.height,
-        layer,
-        size: layer === 0 ? 1 + random() * 1.4 : 1.6 + random() * 1.6,
-        twinkle: random() * Math.PI * 2,
-      });
-    }
-  }
-  const state = {
-    ship, sites, asteroids, pods, stars, sun: SUN,
-    ore: 0, crystal: 0, data: 0,
-    charted: 0, score: 0, elapsed: 0,
-    log: [], won: false, over: false, docked: false,
-    /** World position the ship is steering toward by mouse, or null. */
-    navTarget: null,
+  const sites = SITES.map((s) => ({ ...s, yield: { ...s.yield }, surveyed: s.id === 'home' }));
+  const world = {
+    seed,
+    time: 0,
+    status: 'playing',
+    ship: { x: 300, y: 640, vx: 0, vy: 0, angle: -Math.PI / 2, fuel: FUEL_MAX, hull: HULL_MAX, grace: 0, thrusting: false },
+    sites,
+    asteroids,
+    pods,
+    ore: 0,
+    crystal: 0,
+    data: 0,
+    log: [],
+    score: 0,
+    timeBonus: 0,
   };
+  addLog(world, '勘测船离港，星图测绘开始。');
+  return world;
+}
 
-  function addLog(text) {
-    state.log.unshift({ time: clock(state.elapsed), text });
-    if (state.log.length > 40) state.log.length = 40;
+export function addLog(world, text) {
+  world.log.push({ t: world.time, text });
+  if (world.log.length > 40) world.log.shift();
+}
+
+export function surveyedCount(world) {
+  return world.sites.filter((s) => s.surveyed).length;
+}
+
+export function allSurveyed(world) {
+  return world.sites.every((s) => s.surveyed);
+}
+
+export function homeSite(world) {
+  return world.sites.find((s) => s.id === 'home');
+}
+
+export function nearestUnsurveyed(world) {
+  let best = null;
+  let bestD = Infinity;
+  for (const site of world.sites) {
+    if (site.surveyed || site.id === 'home') continue;
+    const d = Math.hypot(site.x - world.ship.x, site.y - world.ship.y);
+    if (d < bestD) {
+      bestD = d;
+      best = site;
+    }
+  }
+  return best;
+}
+
+function refreshScore(world) {
+  const resourcePoints = (world.ore + world.crystal + world.data) * SCORE_PER_RESOURCE;
+  const foundPoints = world.sites.filter((s) => s.surveyed && s.id !== 'home').length * SCORE_PER_SITE;
+  world.score = resourcePoints + foundPoints + world.timeBonus;
+}
+
+export function formatTime(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function emptyEvents() {
+  return { scanned: null, mined: null, pod: false, hit: false, docked: false, won: false, lost: false };
+}
+
+// 步进一帧（固定 1/60 秒）。input: { ax, ay, scan }，ax/ay 在 -1 到 1 之间。
+// 返回本步的事件标志位。
+export function stepWorld(world, input, dt = STEP) {
+  const events = emptyEvents();
+  if (world.status !== 'playing') return events;
+  world.time += dt;
+  const ship = world.ship;
+
+  // --- 推进与漂移 ---
+  // 燃料按推力大小成比例烧：满推力每秒 7，轻推少烧；键盘满推即每秒 7
+  const thrustMag = Math.min(1, Math.hypot(input.ax, input.ay));
+  const thrusting = thrustMag > 0 && ship.fuel > 0;
+  ship.thrusting = thrusting;
+  if (thrusting) {
+    ship.vx += input.ax * SHIP_ACCEL * dt;
+    ship.vy += input.ay * SHIP_ACCEL * dt;
+    ship.fuel = Math.max(0, ship.fuel - THRUST_FUEL_PER_SEC * thrustMag * dt);
+  } else {
+    const decay = Math.exp(-DRIFT_DECAY * dt);
+    ship.vx *= decay;
+    ship.vy *= decay;
+  }
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > SHIP_MAX_SPEED) {
+    ship.vx = (ship.vx / speed) * SHIP_MAX_SPEED;
+    ship.vy = (ship.vy / speed) * SHIP_MAX_SPEED;
+  }
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  if (ship.x < SHIP_R) { ship.x = SHIP_R; ship.vx = 0; }
+  if (ship.x > WORLD_W - SHIP_R) { ship.x = WORLD_W - SHIP_R; ship.vx = 0; }
+  if (ship.y < SHIP_R) { ship.y = SHIP_R; ship.vy = 0; }
+  if (ship.y > WORLD_H - SHIP_R) { ship.y = WORLD_H - SHIP_R; ship.vy = 0; }
+  if (speed > 20) ship.angle = Math.atan2(ship.vy, ship.vx);
+  if (ship.grace > 0) ship.grace -= dt;
+
+  // --- 小行星：绕太阳公转 ---
+  for (const ast of world.asteroids) {
+    ast.angle += (ast.speed / ast.orbitR) * dt;
+    ast.spinAngle += ast.spin * dt;
+    if (ast.cooldown > 0) ast.cooldown -= dt;
   }
 
-  function totalResources() {
-    return state.ore + state.crystal + state.data;
-  }
-
-  function refreshScore() {
-    state.score = totalResources() * SCORE.perResource + state.charted * SCORE.perDiscovery;
-  }
-
-  function reset() {
-    ship.x = 300;
-    ship.y = 880;
-    ship.vx = 0;
-    ship.vy = 0;
-    ship.angle = -Math.PI / 2;
-    ship.fuel = SHIP.fuelMax;
-    ship.hull = SHIP.hullMax;
-    ship.invulnerable = 0;
-    ship.thrusting = false;
-    for (const site of sites) site.charted = false;
-    for (const asteroid of asteroids) asteroid.cooldown = 0;
-    for (const pod of pods) pod.taken = false;
-    state.ore = 0;
-    state.crystal = 0;
-    state.data = 0;
-    state.charted = 0;
-    state.score = 0;
-    state.elapsed = 0;
-    state.log = [];
-    state.won = false;
-    state.over = false;
-    state.docked = false;
-    state.navTarget = null;
-    addLog('远航开始：绘完七处星图，回航归档。');
-    addLog('导航：WASD 推进，E 扫描，点击设航线。');
-  }
-
-  /** The nearest site inside scan range, charted or not, or null. */
-  function nearestSiteInRange() {
-    let best = null;
-    let bestDistance = SCAN_RANGE;
-    for (const site of sites) {
-      const d = distance(ship.x, ship.y, site.x, site.y) - site.radius;
-      if (d < bestDistance) {
-        bestDistance = d;
-        best = site;
+  // --- 采矿与撞击 ---
+  for (const ast of world.asteroids) {
+    const pos = asteroidPosition(ast);
+    const d = Math.hypot(pos.x - ship.x, pos.y - ship.y);
+    if (d < ast.r + MINE_RANGE_EXTRA && ast.cooldown <= 0) {
+      ast.cooldown = MINE_COOLDOWN;
+      world.ore += MINE_ORE;
+      events.mined = ast;
+      addLog(world, `小行星带采矿，矿石 +${MINE_ORE}。`);
+    }
+    if (d < ast.r + SHIP_R - 2) {
+      // 把飞船撞开：沿连线方向推出重叠，再反弹速度
+      const nx = (ship.x - pos.x) / (d || 1);
+      const ny = (ship.y - pos.y) / (d || 1);
+      ship.x = pos.x + nx * (ast.r + SHIP_R);
+      ship.y = pos.y + ny * (ast.r + SHIP_R);
+      const dot = ship.vx * nx + ship.vy * ny;
+      ship.vx -= 2 * dot * nx;
+      ship.vy -= 2 * dot * ny;
+      ship.vx += nx * 120;
+      ship.vy += ny * 120;
+      if (ship.grace <= 0) {
+        ship.hull = Math.max(0, ship.hull - ASTEROID_HIT_DAMAGE);
+        ship.grace = HIT_GRACE;
+        events.hit = true;
+        addLog(world, `撞上小行星，船体 -${ASTEROID_HIT_DAMAGE}。`);
       }
     }
-    return best;
   }
 
-  /**
-   * Scan the nearest site in range. Charting it pays its yield once, writes the discovery
-   * log and, when the last site is charted, tells the player to head home.
-   */
-  function scan() {
-    const site = nearestSiteInRange();
-    if (site === null || site.charted) return 0;
-    site.charted = true;
-    state.charted += 1;
-    if (site.kind === 'ore') state.ore += site.yield;
-    else if (site.kind === 'crystal') state.crystal += site.yield;
-    else if (site.kind === 'data') state.data += site.yield;
-    addLog(site.log);
-    if (site.kind === 'station') addLog('家园站已入图：七处星图待绘。');
-    if (state.charted === MISSION_TARGET) {
-      addLog('星图已绘完：回航家园站，停靠归档！');
+  // --- 燃料舱 ---
+  for (const pod of world.pods) {
+    if (pod.taken) continue;
+    const d = Math.hypot(pod.x - ship.x, pod.y - ship.y);
+    if (d < POD_PICKUP_RANGE) {
+      pod.taken = true;
+      ship.fuel = Math.min(FUEL_MAX, ship.fuel + POD_FUEL);
+      events.pod = true;
+      addLog(world, `拾取漂流燃料舱，燃料 +${POD_FUEL}。`);
     }
-    refreshScore();
-    return EVENT_SCAN;
   }
 
-  /**
-   * One fixed step. `thrust` is { x, y } in -1..1 from the keys; when the player clicked a
-   * navigation target and no key is held, the ship steers toward it instead.
-   */
-  function step(dt, thrust) {
-    let events = 0;
-    if (state.won || state.over) return events;
-    state.elapsed += dt;
-    if (ship.invulnerable > 0) ship.invulnerable = Math.max(0, ship.invulnerable - dt);
-
-    // Steering: keys win; otherwise the mouse's navigation target steers, and arriving clears it.
-    let tx = thrust.x;
-    let ty = thrust.y;
-    if (tx === 0 && ty === 0 && state.navTarget !== null) {
-      const dx = state.navTarget.x - ship.x;
-      const dy = state.navTarget.y - ship.y;
-      const d = Math.hypot(dx, dy);
-      if (d < 26) {
-        state.navTarget = null;
-      } else {
-        const slow = Math.min(1, d / 220);
-        tx = (dx / d) * slow;
-        ty = (dy / d) * slow;
+  // --- 扫描 ---
+  if (input.scan) {
+    let target = null;
+    let targetD = Infinity;
+    for (const site of world.sites) {
+      if (site.surveyed || site.id === 'home') continue;
+      const d = Math.hypot(site.x - ship.x, site.y - ship.y) - site.r;
+      if (d <= SCAN_RANGE && d < targetD) {
+        targetD = d;
+        target = site;
       }
     }
-    const magnitude = Math.hypot(tx, ty);
-    ship.thrusting = false;
-    if (magnitude > 0.01 && ship.fuel > 0) {
-      const nx = tx / Math.max(1, magnitude);
-      const ny = ty / Math.max(1, magnitude);
-      ship.vx += nx * SHIP.accel * dt;
-      ship.vy += ny * SHIP.accel * dt;
-      ship.angle = Math.atan2(ny, nx);
-      ship.fuel = Math.max(0, ship.fuel - SHIP.fuelBurn * dt);
-      ship.thrusting = true;
+    if (target) {
+      target.surveyed = true;
+      world.ore += target.yield.ore;
+      world.crystal += target.yield.crystal;
+      world.data += target.yield.data;
+      events.scanned = target;
+      const gains = [];
+      if (target.yield.ore) gains.push(`矿石 +${target.yield.ore}`);
+      if (target.yield.crystal) gains.push(`晶体 +${target.yield.crystal}`);
+      if (target.yield.data) gains.push(`数据 +${target.yield.data}`);
+      addLog(world, `绘入星图：${target.name}（${gains.join('、')}）。`);
     }
-    const drag = Math.exp(-SHIP.drag * dt);
-    ship.vx *= drag;
-    ship.vy *= drag;
-    const speed = Math.hypot(ship.vx, ship.vy);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
-    }
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    if (ship.x < 20) { ship.x = 20; ship.vx = Math.abs(ship.vx) * 0.5; }
-    if (ship.x > WORLD.width - 20) { ship.x = WORLD.width - 20; ship.vx = -Math.abs(ship.vx) * 0.5; }
-    if (ship.y < 20) { ship.y = 20; ship.vy = Math.abs(ship.vy) * 0.5; }
-    if (ship.y > WORLD.height - 20) { ship.y = WORLD.height - 20; ship.vy = -Math.abs(ship.vy) * 0.5; }
+  }
 
-    // Docking at Haven Station: refuel, repair, and file the atlas when it is complete.
-    const haven = sites[0];
-    const havenDistance = distance(ship.x, ship.y, haven.x, haven.y) - haven.radius;
-    const wasDocked = state.docked;
-    state.docked = havenDistance < DOCK_RANGE;
-    if (state.docked) {
-      ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + DOCK_REFUEL * dt);
-      ship.hull = Math.min(SHIP.hullMax, ship.hull + DOCK_REPAIR * dt);
-      if (!wasDocked) events |= EVENT_DOCK;
-      if (state.charted === MISSION_TARGET) {
-        state.won = true;
-        const bonus = Math.max(0, Math.round(600 - state.elapsed)) * SCORE.timeBonusPerSecond;
-        state.score += bonus;
-        addLog(`任务完成：星图归档！用时 ${clock(state.elapsed)}，时间奖励 +${bonus}。`);
-        return events | EVENT_WIN;
-      }
+  // --- 停靠家园站：补给与归档 ---
+  const home = homeSite(world);
+  const homeD = Math.hypot(home.x - ship.x, home.y - ship.y);
+  if (homeD < DOCK_RANGE) {
+    events.docked = true;
+    ship.fuel = Math.min(FUEL_MAX, ship.fuel + DOCK_FUEL_PER_SEC * dt);
+    ship.hull = Math.min(HULL_MAX, ship.hull + DOCK_REPAIR_PER_SEC * dt);
+    if (allSurveyed(world)) {
+      world.status = 'won';
+      world.timeBonus = Math.max(0, TIME_BONUS_BASE - Math.floor(world.time));
+      refreshScore(world);
+      events.won = true;
+      addLog(world, `星图归档完成，任务完成！时间奖励 +${world.timeBonus}。`);
+      return events;
     }
+  }
 
-    // The asteroid belt: a close pass mines ore; a hard hit damages the hull.
-    for (const asteroid of asteroids) {
-      asteroid.x += asteroid.vx * dt;
-      asteroid.y += asteroid.vy * dt;
-      if (asteroid.x < 0 || asteroid.x > WORLD.width) asteroid.vx *= -1;
-      if (asteroid.y < 0 || asteroid.y > WORLD.height) asteroid.vy *= -1;
-      if (asteroid.cooldown > 0) asteroid.cooldown -= dt;
-      const d = distance(ship.x, ship.y, asteroid.x, asteroid.y);
-      if (asteroid.cooldown <= 0 && d < asteroid.radius + 36) {
-        asteroid.cooldown = ASTEROID_COOLDOWN;
-        state.ore += ASTEROID_ORE;
-        addLog(`小行星带采矿：矿石 +${ASTEROID_ORE}。`);
-        refreshScore();
-        events |= EVENT_MINE;
-      } else if (ship.invulnerable === 0 && d < asteroid.radius + SHIP.radius - 2) {
-        ship.hull -= SHIP.hitDamage;
-        ship.invulnerable = SHIP.hitGrace;
-        const push = Math.max(1, d);
-        ship.vx += ((ship.x - asteroid.x) / push) * 160;
-        ship.vy += ((ship.y - asteroid.y) / push) * 160;
-        addLog(`撞上小行星：船体 -${SHIP.hitDamage}。`);
-        events |= EVENT_HIT;
-        if (ship.hull <= 0) {
-          ship.hull = 0;
-          state.over = true;
-          addLog('船体损毁：远航结束。');
-          return events | EVENT_OVER;
-        }
-      }
-    }
-
-    // Drifting fuel pods: fly through one to take its fuel.
-    for (const pod of pods) {
-      if (pod.taken) continue;
-      if (distance(ship.x, ship.y, pod.x, pod.y) < 34) {
-        pod.taken = true;
-        ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + POD_FUEL);
-        addLog(`拾取燃料舱：燃料 +${POD_FUEL}。`);
-        events |= EVENT_POD;
-      }
-    }
+  // --- 船体归零 ---
+  if (ship.hull <= 0) {
+    world.status = 'lost';
+    refreshScore(world);
+    events.lost = true;
+    addLog(world, '船体损毁，任务失败。');
     return events;
   }
 
-  reset();
-  return { state, reset, step, scan, nearestSiteInRange, addLog, refreshScore };
+  refreshScore(world);
+  return events;
 }

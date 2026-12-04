@@ -1,85 +1,107 @@
-// Keyboard and pointer input. Held keys give a thrust vector; one-shot presses (start, scan,
-// pause) are queued as bit flags and taken once by the loop, so a press between two frames is
-// never lost and never counted twice. A mouse click on the canvas picks a navigation target in
-// world coordinates, which the loop turns into a thrust direction for mouse-only steering.
+// 键盘与鼠标输入：方向键/WASD 为推力，E 扫描，P/Esc 暂停，空格/回车确认。
+// 一次性按键用标志位队列，主循环取走即清零，防重复触发。
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_SCAN = 2;
-export const ACTION_PAUSE = 4;
+const THRUST_KEYS = {
+  KeyW: [0, -1],
+  ArrowUp: [0, -1],
+  KeyS: [0, 1],
+  ArrowDown: [0, 1],
+  KeyA: [-1, 0],
+  ArrowLeft: [-1, 0],
+  KeyD: [1, 0],
+  ArrowRight: [1, 0],
+};
 
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const SCAN = new Set(['KeyE']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+export function createInput(canvas) {
+  const held = new Set();
+  const queue = { scan: false, pause: false, confirm: false };
+  let click = null;
 
-export function createInput(target) {
-  let up = false;
-  let down = false;
-  let left = false;
-  let right = false;
-  let actions = 0;
-  /** World position the player clicked to navigate toward, or null. */
-  let navTarget = null;
+  function onKeyDown(event) {
+    if (event.code in THRUST_KEYS) {
+      held.add(event.code);
+      event.preventDefault();
+      return;
+    }
+    if (event.repeat) return;
+    if (event.code === 'KeyE') queue.scan = true;
+    else if (event.code === 'KeyP' || event.code === 'Escape') queue.pause = true;
+    else if (event.code === 'Space' || event.code === 'Enter') {
+      queue.confirm = true;
+      event.preventDefault();
+    }
+  }
 
-  window.addEventListener('keydown', (event) => {
-    if (UP.has(event.code)) up = true;
-    else if (DOWN.has(event.code)) down = true;
-    else if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (SCAN.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_SCAN;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (UP.has(event.code)) up = false;
-    else if (DOWN.has(event.code)) down = false;
-    else if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    up = false;
-    down = false;
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', (event) => {
-    actions |= ACTION_CONFIRM;
-    navTarget = { x: event.clientX, y: event.clientY, screen: true };
-  });
+  function onKeyUp(event) {
+    held.delete(event.code);
+  }
+
+  function onMouseDown(event) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    click = {
+      x: (event.clientX - rect.left) * scaleX,
+      y: (event.clientY - rect.top) * scaleY,
+    };
+  }
+
+  function releaseAll() {
+    held.clear();
+    queue.scan = false;
+    queue.pause = false;
+    queue.confirm = false;
+    click = null;
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', releaseAll);
+  canvas.addEventListener('mousedown', onMouseDown);
 
   return {
-    /** Thrust as { x, y } in -1..1, from held keys (keyboard steers; mouse steers via nav). */
-    thrust() {
-      return { x: (right ? 1 : 0) - (left ? 1 : 0), y: (down ? 1 : 0) - (up ? 1 : 0) };
+    // 当前推力方向（已归一化，长度不超过 1）
+    thrustVector() {
+      let x = 0;
+      let y = 0;
+      for (const code of held) {
+        const dir = THRUST_KEYS[code];
+        if (dir) {
+          x += dir[0];
+          y += dir[1];
+        }
+      }
+      const len = Math.hypot(x, y);
+      if (len > 1) {
+        x /= len;
+        y /= len;
+      }
+      return { x, y };
     },
-    /** True while any thrust key is held. */
     hasThrust() {
-      return up || down || left || right;
+      return held.size > 0;
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    takeScan() {
+      const v = queue.scan;
+      queue.scan = false;
+      return v;
     },
-    /** The latest click's screen position, or null; cleared once read. */
-    takeNavClick() {
-      const click = navTarget;
-      navTarget = null;
-      return click;
+    takePause() {
+      const v = queue.pause;
+      queue.pause = false;
+      return v;
     },
-    /** Forget a navigation target (reached it, or the player took the keys). */
-    clearNav() {
-      navTarget = null;
+    takeConfirm() {
+      const v = queue.confirm;
+      queue.confirm = false;
+      return v;
     },
+    // 取走最近一次画布点击（画布坐标），没有则返回 null
+    takeClick() {
+      const v = click;
+      click = null;
+      return v;
+    },
+    releaseAll,
   };
 }

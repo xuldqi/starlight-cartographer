@@ -1,534 +1,617 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 view
-// is scaled to fit the window and centred; a camera follows the ship across the 2400x1500
-// system, so the map reads as a place and the minimap shows where everything is. Canvas shapes
-// and text only: every planet, the ship and the station are drawn, not copied.
+// 全部绘画：星空、星云、太阳、地点、小行星、燃料舱、飞船、航线、
+// 抬头栏、日志、小地图、五屏面板，以及屏幕到世界的坐标换算。
+import {
+  VIEW_W, VIEW_H, WORLD_W, WORLD_H, SUN, NEBULAE, PALETTE, FONTS,
+  SCAN_RANGE, DOCK_RANGE, SHIP_R, FUEL_MAX, HULL_MAX, SITE_COUNT,
+} from './config.js';
+import { makeRng, range } from './random.js';
+import { asteroidPosition, surveyedCount, formatTime } from './world.js';
 
-import { DOCK_RANGE, FONT, MISSION_TARGET, PALETTE, SCAN_RANGE, SHIP, VIEW, WORLD } from './config.js';
-
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-export const SCREEN_WIN = 'win';
-
-/** Fixed nebula clouds, placed once so the backdrop is the same every run. */
-const NEBULAE = [
-  { x: 420, y: 260, r: 320, color: '#1b1440' },
-  { x: 1980, y: 1150, r: 360, color: '#0d2b33' },
-  { x: 1150, y: 1350, r: 280, color: '#241a4d' },
-  { x: 2050, y: 420, r: 240, color: '#0d2b33' },
-];
-
-const PANEL = { width: 620, top: 150, line: 32, bottom: 74 };
-const LOG_WIDTH = 330;
-const LOG_LINES = 6;
-const MAP = { width: 190, height: 118 };
-
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
+// 两层视差星空：固定种子，每局同一片星空
+function buildStars() {
+  const rng = makeRng(20261204);
+  const layers = [];
+  for (let layer = 0; layer < 2; layer++) {
+    const stars = [];
+    for (let i = 0; i < 130; i++) {
+      stars.push({
+        x: range(rng, 0, WORLD_W),
+        y: range(rng, 0, WORLD_H),
+        r: range(rng, 0.6, layer === 0 ? 1.4 : 2.2),
+        a: range(rng, 0.35, 1),
+      });
     }
-    return text;
+    layers.push({ factor: layer === 0 ? 0.3 : 0.6, stars });
+  }
+  return layers;
+}
+const STAR_LAYERS = buildStars();
+
+// 每处地点的固定表面斑点：按地点序号取种，画面稳定不闪烁
+function siteSpots(index) {
+  const rng = makeRng(1000 + index * 77);
+  const spots = [];
+  for (let i = 0; i < 7; i++) {
+    spots.push({
+      a: range(rng, 0, Math.PI * 2),
+      d: range(rng, 0.15, 0.72),
+      r: range(rng, 0.08, 0.22),
+    });
+  }
+  return spots;
+}
+const SITE_SPOTS = [0, 1, 2, 3, 4, 5, 6].map(siteSpots);
+
+// 镜头跟随飞船，并限制在世界内
+export function computeCamera(ship) {
+  return {
+    x: Math.max(0, Math.min(WORLD_W - VIEW_W, ship.x - VIEW_W / 2)),
+    y: Math.max(0, Math.min(WORLD_H - VIEW_H, ship.y - VIEW_H / 2)),
   };
 }
 
-/** A deterministic wobble for a planet's surface marks, from its index alone. */
-function markSeed(index, slot) {
-  const n = Math.sin(index * 127.1 + slot * 311.7) * 43758.5453;
-  return n - Math.floor(n);
+export function screenToWorld(sx, sy, camera) {
+  return { x: sx + camera.x, y: sy + camera.y };
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const camera = { x: 0, y: 0 };
-  const oreLabel = cachedLabel('矿石 ');
-  const crystalLabel = cachedLabel('晶体 ');
-  const dataLabel = cachedLabel('数据 ');
-  const scoreLabel = cachedLabel('分数 ');
-  const chartLabel = cachedLabel('星图 ');
-  const fuelLabel = cachedLabel('燃料 ');
-  const hullLabel = cachedLabel('船体 ');
-  const timeLabel = cachedLabel('');
+function truncate(text, maxLen) {
+  return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+}
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / VIEW.width, height / VIEW.height);
-    view.x = (width - VIEW.width * view.scale) / 2;
-    view.y = (height - VIEW.height * view.scale) / 2;
-  }
+function shade(hex, factor) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.max(0, Math.round(((n >> 16) & 255) * factor)));
+  const g = Math.min(255, Math.max(0, Math.round(((n >> 8) & 255) * factor)));
+  const b = Math.min(255, Math.max(0, Math.round((n & 255) * factor)));
+  return `rgb(${r}, ${g}, ${b})`;
+}
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.textBaseline = 'alphabetic';
-    context.fillText(value, x, y);
-  }
-
-  function bar(x, y, width, height, fraction, color, label) {
-    context.fillStyle = 'rgba(255,255,255,0.12)';
-    context.fillRect(x, y, width, height);
-    context.fillStyle = color;
-    context.fillRect(x, y, width * Math.max(0, Math.min(1, fraction)), height);
-    text(label, x, y - 6, 13, PALETTE.muted, 'left');
-  }
-
-  function drawStars(state) {
-    for (const star of state.stars) {
-      const parallax = star.layer === 0 ? 0.25 : 0.55;
-      const sx = star.x - camera.x * parallax;
-      const sy = star.y - camera.y * parallax;
-      const wrappedX = ((sx % WORLD.width) + WORLD.width) % WORLD.width;
-      const wrappedY = ((sy % WORLD.height) + WORLD.height) % WORLD.height;
-      if (wrappedX < -10 || wrappedX > VIEW.width + 10 || wrappedY < -10 || wrappedY > VIEW.height + 10) continue;
-      const twinkle = 0.55 + 0.45 * Math.sin(state.elapsed * 2 + star.twinkle);
-      context.globalAlpha = star.layer === 0 ? 0.5 * twinkle : 0.9 * twinkle;
-      context.fillStyle = '#dfe8ff';
-      context.fillRect(wrappedX, wrappedY, star.size, star.size);
-    }
-    context.globalAlpha = 1;
-  }
-
-  function drawNebulae() {
-    for (const nebula of NEBULAE) {
-      const gradient = context.createRadialGradient(
-        nebula.x - camera.x, nebula.y - camera.y, 0,
-        nebula.x - camera.x, nebula.y - camera.y, nebula.r,
-      );
-      gradient.addColorStop(0, nebula.color);
-      gradient.addColorStop(1, 'rgba(5,7,15,0)');
-      context.fillStyle = gradient;
-      context.fillRect(nebula.x - camera.x - nebula.r, nebula.y - camera.y - nebula.r, nebula.r * 2, nebula.r * 2);
+function drawBackground(ctx, camera) {
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  grad.addColorStop(0, PALETTE.spaceEdge);
+  grad.addColorStop(1, PALETTE.space);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  for (const layer of STAR_LAYERS) {
+    for (const star of layer.stars) {
+      const sx = star.x - camera.x * layer.factor;
+      const sy = star.y - camera.y * layer.factor;
+      if (sx < -4 || sx > VIEW_W + 4 || sy < -4 || sy > VIEW_H + 4) continue;
+      ctx.globalAlpha = star.a;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(sx, sy, star.r, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
-
-  function drawSun(state) {
-    const x = state.sun.x - camera.x;
-    const y = state.sun.y - camera.y;
-    const glow = context.createRadialGradient(x, y, 0, x, y, state.sun.radius * 3);
-    glow.addColorStop(0, 'rgba(255, 214, 130, 0.55)');
-    glow.addColorStop(0.4, 'rgba(255, 170, 80, 0.18)');
-    glow.addColorStop(1, 'rgba(255, 170, 80, 0)');
-    context.fillStyle = glow;
-    context.fillRect(x - state.sun.radius * 3, y - state.sun.radius * 3, state.sun.radius * 6, state.sun.radius * 6);
-    context.fillStyle = '#ffd682';
-    context.beginPath();
-    context.arc(x, y, state.sun.radius, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = '#fff3c4';
-    context.beginPath();
-    context.arc(x, y, state.sun.radius * 0.62, 0, Math.PI * 2);
-    context.fill();
+  ctx.globalAlpha = 1;
+  for (const neb of NEBULAE) {
+    const sx = neb.x - camera.x;
+    const sy = neb.y - camera.y;
+    if (sx < -neb.r || sx > VIEW_W + neb.r || sy < -neb.r || sy > VIEW_H + neb.r) continue;
+    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, neb.r);
+    g.addColorStop(0, neb.color);
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(sx, sy, neb.r, 0, Math.PI * 2);
+    ctx.fill();
   }
+}
 
-  function drawSite(site, index, state, showLabels) {
-    const x = site.x - camera.x;
-    const y = site.y - camera.y;
-    if (x < -160 || x > VIEW.width + 160 || y < -160 || y > VIEW.height + 160) return;
-    const pulse = 0.5 + 0.5 * Math.sin(state.elapsed * 2.4 + index);
-    // Names sit under the body and above it: draw them only where the whole label fits on
-    // screen and clear of the HUD, the log and the minimap, so no text is ever cut in half.
-    // The title screen hides labels outright: its panel carries the words.
-    const labelClear = showLabels && x > 110 && x < VIEW.width - LOG_WIDTH - 60 && y - site.radius - 30 > 70 && y + site.radius + 46 < VIEW.height - MAP.height - 30;
-    if (!site.charted && labelClear) {
-      context.strokeStyle = `rgba(242, 201, 76, ${0.25 + 0.35 * pulse})`;
-      context.lineWidth = 2;
-      context.setLineDash([6, 8]);
-      context.beginPath();
-      context.arc(x, y, site.radius + 16, 0, Math.PI * 2);
-      context.stroke();
-      context.setLineDash([]);
-      text('?', x, y - site.radius - 26, 22, PALETTE.gold, 'center');
-    }
-    const glow = context.createRadialGradient(x, y, site.radius * 0.4, x, y, site.radius * 1.7);
-    glow.addColorStop(0, site.glow);
-    glow.addColorStop(1, 'rgba(5,7,15,0)');
-    context.globalAlpha = 0.35;
-    context.fillStyle = glow;
-    context.fillRect(x - site.radius * 1.7, y - site.radius * 1.7, site.radius * 3.4, site.radius * 3.4);
-    context.globalAlpha = 1;
+function drawSun(ctx, camera, time) {
+  const sx = SUN.x - camera.x;
+  const sy = SUN.y - camera.y;
+  const pulse = 1 + Math.sin(time * 0.8) * 0.04;
+  const glow = ctx.createRadialGradient(sx, sy, SUN.r * 0.4, sx, sy, SUN.r * 2.4 * pulse);
+  glow.addColorStop(0, 'rgba(255, 190, 80, 0.55)');
+  glow.addColorStop(0.5, 'rgba(255, 140, 50, 0.18)');
+  glow.addColorStop(1, 'rgba(255, 120, 40, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(sx, sy, SUN.r * 2.4 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+  const body = ctx.createRadialGradient(sx - SUN.r * 0.25, sy - SUN.r * 0.25, 4, sx, sy, SUN.r);
+  body.addColorStop(0, '#fff3c4');
+  body.addColorStop(0.55, '#ffb347');
+  body.addColorStop(1, '#ff7b2f');
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(sx, sy, SUN.r, 0, Math.PI * 2);
+  ctx.fill();
+}
 
-    if (site.kind === 'station') {
-      // Haven Station: a ringed dock with blinking lights.
-      context.strokeStyle = site.color;
-      context.lineWidth = 5;
-      context.beginPath();
-      context.arc(x, y, site.radius * 0.72, 0, Math.PI * 2);
-      context.stroke();
-      context.fillStyle = '#202a44';
-      context.beginPath();
-      context.arc(x, y, site.radius * 0.42, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = site.color;
-      for (let arm = 0; arm < 4; arm += 1) {
-        const a = (arm * Math.PI) / 2 + state.elapsed * 0.25;
-        context.beginPath();
-        context.arc(x + Math.cos(a) * site.radius * 0.72, y + Math.sin(a) * site.radius * 0.72, 4, 0, Math.PI * 2);
-        context.fill();
-      }
-      context.fillStyle = pulse > 0.7 ? '#ffffff' : site.color;
-      context.beginPath();
-      context.arc(x, y, 5, 0, Math.PI * 2);
-      context.fill();
-    } else if (site.id === 'kestrel') {
-      // The derelict: a broken hull, dark against its beacon.
-      context.save();
-      context.translate(x, y);
-      context.rotate(-0.5);
-      context.fillStyle = '#5a4a28';
-      context.fillRect(-site.radius, -9, site.radius * 2, 18);
-      context.fillStyle = '#d8b25a';
-      context.fillRect(-site.radius * 0.4, -13, 12, 26);
-      context.fillStyle = '#3a2f18';
-      context.beginPath();
-      context.moveTo(site.radius, 0);
-      context.lineTo(site.radius * 0.6, -12);
-      context.lineTo(site.radius * 0.6, 12);
-      context.closePath();
-      context.fill();
-      context.restore();
-      context.fillStyle = pulse > 0.5 ? '#ffe9a8' : '#d8b25a';
-      context.beginPath();
-      context.arc(x - site.radius * 0.4, y - 13, 4, 0, Math.PI * 2);
-      context.fill();
-    } else {
-      // A planet: a disc with darker surface marks and a lit edge.
-      context.fillStyle = site.color;
-      context.beginPath();
-      context.arc(x, y, site.radius, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = 'rgba(0,0,0,0.18)';
-      for (let slot = 0; slot < 5; slot += 1) {
-        const a = markSeed(index, slot) * Math.PI * 2;
-        const r = markSeed(index, slot + 9) * site.radius * 0.6;
-        context.beginPath();
-        context.arc(x + Math.cos(a) * r, y + Math.sin(a) * r, site.radius * (0.12 + markSeed(index, slot + 4) * 0.16), 0, Math.PI * 2);
-        context.fill();
-      }
-      context.strokeStyle = 'rgba(255,255,255,0.35)';
-      context.lineWidth = 2;
-      context.beginPath();
-      context.arc(x, y, site.radius - 1, -2.4, -0.6);
-      context.stroke();
-      if (site.id === 'tidepool') {
-        context.strokeStyle = 'rgba(207, 232, 255, 0.7)';
-        context.lineWidth = 3;
-        context.beginPath();
-        context.ellipse(x, y, site.radius * 1.45, site.radius * 0.32, -0.35, 0, Math.PI * 2);
-        context.stroke();
-      }
-      if (site.id === 'shroud') {
-        context.strokeStyle = 'rgba(197, 140, 255, 0.8)';
-        context.lineWidth = 2;
-        for (let ring = 0; ring < 3; ring += 1) {
-          context.beginPath();
-          context.arc(x, y, site.radius * (0.5 + ring * 0.3), state.elapsed * (0.6 + ring * 0.2), state.elapsed * (0.6 + ring * 0.2) + Math.PI * 1.2);
-          context.stroke();
-        }
-      }
+function drawPlanetDisc(ctx, x, y, r, color, index, time) {
+  const grad = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
+  grad.addColorStop(0, shade(color, 1.25));
+  grad.addColorStop(0.6, color);
+  grad.addColorStop(1, shade(color, 0.45));
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  // 深色表面斑点
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+  for (const spot of SITE_SPOTS[index]) {
+    const px = x + Math.cos(spot.a) * spot.d * r;
+    const py = y + Math.sin(spot.a) * spot.d * r;
+    ctx.beginPath();
+    ctx.arc(px, py, spot.r * r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 朝太阳一侧的亮边
+  const sunAngle = Math.atan2(SUN.y - y, SUN.x - x);
+  ctx.strokeStyle = 'rgba(255, 240, 200, 0.65)';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(x, y, r - 1, sunAngle - 1.1, sunAngle + 1.1);
+  ctx.stroke();
+}
+
+function drawSite(ctx, site, index, camera, time) {
+  const x = site.x - camera.x;
+  const y = site.y - camera.y;
+  if (x < -site.r - 120 || x > VIEW_W + site.r + 120 || y < -site.r - 120 || y > VIEW_H + site.r + 120) return;
+  const r = site.r;
+
+  if (site.kind === 'station') {
+    // 家园站：带四盏环绕灯的环形船坞
+    ctx.strokeStyle = '#cfe8ff';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(160, 200, 255, 0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, r - 12, 0, Math.PI * 2);
+    ctx.stroke();
+    const hub = ctx.createRadialGradient(x - 8, y - 8, 2, x, y, r * 0.5);
+    hub.addColorStop(0, '#eaf6ff');
+    hub.addColorStop(1, '#5f8fc9');
+    ctx.fillStyle = hub;
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    for (let i = 0; i < 4; i++) {
+      const a = time * 0.25 + (i * Math.PI) / 2;
+      const lx = x + Math.cos(a) * r;
+      const ly = y + Math.sin(a) * r;
+      ctx.fillStyle = i % 2 === 0 ? '#ffd166' : '#7ddc8a';
+      ctx.beginPath();
+      ctx.arc(lx, ly, 4.5, 0, Math.PI * 2);
+      ctx.fill();
     }
-    // Name and state under the body, only where the label fits on screen.
-    if (labelClear) {
-      text(site.name, x, y + site.radius + 22, 16, site.charted ? PALETTE.text : PALETTE.gold, 'center');
-      if (site.charted) {
-        text('已绘入星图 ✓', x, y + site.radius + 42, 13, PALETTE.muted, 'center');
-      } else {
-        text(site.blurb, x, y + site.radius + 42, 13, PALETTE.muted, 'center');
+  } else if (site.id === 'kestrel') {
+    // 废弃船红隼：倾斜断裂船体加闪烁信标
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-0.5);
+    ctx.fillStyle = '#8a7a5c';
+    ctx.beginPath();
+    ctx.moveTo(-34, -8);
+    ctx.lineTo(10, -12);
+    ctx.lineTo(34, -4);
+    ctx.lineTo(10, 4);
+    ctx.lineTo(-30, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#6b5f49';
+    ctx.beginPath();
+    ctx.moveTo(16, -14);
+    ctx.lineTo(30, -20);
+    ctx.lineTo(38, -6);
+    ctx.lineTo(22, -2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    const blink = 0.35 + 0.65 * Math.abs(Math.sin(time * 2.2));
+    ctx.globalAlpha = blink;
+    ctx.fillStyle = '#ff5e4d';
+    ctx.beginPath();
+    ctx.arc(x + 26, y - 26, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  } else {
+    drawPlanetDisc(ctx, x, y, r, site.color, index, time);
+    if (site.id === 'tide') {
+      // 潮汐星：椭圆光环
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(-0.35);
+      ctx.strokeStyle = 'rgba(190, 235, 255, 0.75)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r + 16, (r + 16) * 0.32, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (site.id === 'veil') {
+      // 帷幕异常：三道旋转弧线
+      for (let i = 0; i < 3; i++) {
+        const a0 = time * 0.6 + (i * Math.PI * 2) / 3;
+        ctx.strokeStyle = i === 0 ? 'rgba(255, 209, 102, 0.9)' : 'rgba(183, 138, 232, 0.7)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(x, y, r + 12 + i * 7, a0, a0 + 1.5);
+        ctx.stroke();
       }
     }
   }
 
-  function drawAsteroids(state) {
-    for (const asteroid of state.asteroids) {
-      const x = asteroid.x - camera.x;
-      const y = asteroid.y - camera.y;
-      if (x < -60 || x > VIEW.width + 60 || y < -60 || y > VIEW.height + 60) continue;
-      context.fillStyle = '#6f7480';
-      context.beginPath();
-      for (let p = 0; p < asteroid.vertices.length; p += 1) {
-        const a = (p / asteroid.vertices.length) * Math.PI * 2;
-        const r = asteroid.radius * asteroid.vertices[p];
-        if (p === 0) context.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
-        else context.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
-      }
-      context.closePath();
-      context.fill();
-      context.fillStyle = 'rgba(0,0,0,0.25)';
-      context.beginPath();
-      context.arc(x - asteroid.radius * 0.25, y - asteroid.radius * 0.2, asteroid.radius * 0.3, 0, Math.PI * 2);
-      context.fill();
-      if (asteroid.cooldown > 0) {
-        context.strokeStyle = 'rgba(255, 154, 77, 0.5)';
-        context.lineWidth = 2;
-        context.beginPath();
-        context.arc(x, y, asteroid.radius + 8, 0, Math.PI * 2);
-        context.stroke();
-      }
-    }
+  if (!site.surveyed) {
+    // 未绘地点：金色虚线圈与问号
+    ctx.setLineDash([8, 7]);
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, r + 18, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = PALETTE.gold;
+    ctx.font = FONTS.panelTitle;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('?', x, y - r - 34);
+  } else if (site.id !== 'home') {
+    ctx.fillStyle = PALETTE.gold;
+    ctx.font = FONTS.siteName;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${site.name} · 已绘入星图`, x, y - r - 22);
+  } else {
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = FONTS.siteName;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('家园站', x, y - r - 22);
   }
+}
 
-  function drawPods(state) {
-    for (const pod of state.pods) {
-      if (pod.taken) continue;
-      const x = pod.x - camera.x;
-      const y = pod.y - camera.y;
-      if (x < -40 || x > VIEW.width + 40 || y < -40 || y > VIEW.height + 40) continue;
-      const pulse = 0.5 + 0.5 * Math.sin(state.elapsed * 3 + pod.phase);
-      context.strokeStyle = `rgba(77, 216, 194, ${0.3 + 0.4 * pulse})`;
-      context.lineWidth = 2;
-      context.beginPath();
-      context.arc(x, y, 20 + pulse * 5, 0, Math.PI * 2);
-      context.stroke();
-      context.fillStyle = PALETTE.fuel;
-      context.fillRect(x - 7, y - 5, 14, 10);
-      context.fillStyle = '#0a0f22';
-      context.fillRect(x - 3, y - 2, 6, 4);
-    }
+function drawAsteroid(ctx, ast, camera, time) {
+  const pos = asteroidPosition(ast);
+  const x = pos.x - camera.x;
+  const y = pos.y - camera.y;
+  if (x < -ast.r - 60 || x > VIEW_W + ast.r + 60 || y < -ast.r - 60 || y > VIEW_H + ast.r + 60) return;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(ast.spinAngle);
+  ctx.fillStyle = '#6e6a63';
+  ctx.beginPath();
+  ast.verts.forEach((v, i) => {
+    const a = (i / ast.verts.length) * Math.PI * 2;
+    const px = Math.cos(a) * ast.r * v;
+    const py = Math.sin(a) * ast.r * v;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+  ctx.beginPath();
+  ctx.arc(-ast.r * 0.2, ast.r * 0.15, ast.r * 0.45, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  if (ast.cooldown > 0) {
+    // 刚采矿过的带橙色圈
+    ctx.strokeStyle = 'rgba(255, 154, 92, 0.9)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(x, y, ast.r + 8, 0, Math.PI * 2);
+    ctx.stroke();
   }
+}
 
-  function drawShip(state) {
-    const ship = state.ship;
-    const x = ship.x - camera.x;
-    const y = ship.y - camera.y;
-    if (ship.invulnerable > 0 && Math.floor(ship.invulnerable * 10) % 2 === 0) return;
-    context.save();
-    context.translate(x, y);
-    context.rotate(ship.angle);
-    if (ship.thrusting) {
-      const flicker = 12 + 6 * Math.sin(state.elapsed * 37);
-      context.fillStyle = PALETTE.flame;
-      context.beginPath();
-      context.moveTo(-12, -6);
-      context.lineTo(-12 - flicker, 0);
-      context.lineTo(-12, 6);
-      context.closePath();
-      context.fill();
-    }
-    // The ship: a dart silhouette with a gold spine, the shape the player learns to know.
-    context.fillStyle = PALETTE.ship;
-    context.beginPath();
-    context.moveTo(20, 0);
-    context.lineTo(-12, -11);
-    context.lineTo(-6, 0);
-    context.lineTo(-12, 11);
-    context.closePath();
-    context.fill();
-    context.strokeStyle = PALETTE.shipEdge;
-    context.lineWidth = 1.5;
-    context.stroke();
-    context.fillStyle = '#0a0f22';
-    context.beginPath();
-    context.arc(6, 0, 3.5, 0, Math.PI * 2);
-    context.fill();
-    context.restore();
-    // Scan ring and dock ring around the ship.
-    context.strokeStyle = 'rgba(143, 211, 255, 0.35)';
-    context.lineWidth = 1;
-    context.beginPath();
-    context.arc(x, y, SCAN_RANGE, 0, Math.PI * 2);
-    context.stroke();
+function drawPod(ctx, pod, camera, time) {
+  if (pod.taken) return;
+  const x = pod.x - camera.x;
+  const y = pod.y - camera.y;
+  if (x < -40 || x > VIEW_W + 40 || y < -40 || y > VIEW_H + 40) return;
+  const pulse = 12 + Math.sin(time * 2.4 + pod.phase) * 3;
+  ctx.strokeStyle = 'rgba(62, 198, 224, 0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(x, y, pulse + 6, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#3ec6e0';
+  ctx.beginPath();
+  ctx.arc(x, y, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#0b2c38';
+  ctx.beginPath();
+  ctx.arc(x, y, 4, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawShip(ctx, world, camera, time) {
+  const ship = world.ship;
+  const x = ship.x - camera.x;
+  const y = ship.y - camera.y;
+  // 扫描范围圈
+  ctx.setLineDash([5, 8]);
+  ctx.strokeStyle = PALETTE.scanRing;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(x, y, SCAN_RANGE, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const blink = ship.grace > 0 && Math.floor(time * 12) % 2 === 0;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(ship.angle);
+  if (ship.thrusting) {
+    // 推进尾焰
+    const flameLen = 20 + Math.sin(time * 30) * 6;
+    const flame = ctx.createLinearGradient(-SHIP_R, 0, -SHIP_R - flameLen, 0);
+    flame.addColorStop(0, 'rgba(255, 200, 90, 0.95)');
+    flame.addColorStop(1, 'rgba(255, 90, 40, 0)');
+    ctx.fillStyle = flame;
+    ctx.beginPath();
+    ctx.moveTo(-SHIP_R + 2, -6);
+    ctx.lineTo(-SHIP_R - flameLen, 0);
+    ctx.lineTo(-SHIP_R + 2, 6);
+    ctx.closePath();
+    ctx.fill();
   }
+  ctx.globalAlpha = blink ? 0.35 : 1;
+  // 金色箭镖形飞船
+  ctx.fillStyle = PALETTE.ship;
+  ctx.beginPath();
+  ctx.moveTo(SHIP_R + 6, 0);
+  ctx.lineTo(-SHIP_R, -10);
+  ctx.lineTo(-SHIP_R + 6, 0);
+  ctx.lineTo(-SHIP_R, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#7a5b12';
+  ctx.beginPath();
+  ctx.arc(2, 0, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
 
-  function drawNavLine(state) {
-    if (state.navTarget === null) return;
-    const sx = state.ship.x - camera.x;
-    const sy = state.ship.y - camera.y;
-    const tx = state.navTarget.x - camera.x;
-    const ty = state.navTarget.y - camera.y;
-    context.strokeStyle = PALETTE.navLine;
-    context.lineWidth = 2;
-    context.setLineDash([8, 8]);
-    context.beginPath();
-    context.moveTo(sx, sy);
-    context.lineTo(tx, ty);
-    context.stroke();
-    context.setLineDash([]);
-    context.strokeStyle = PALETTE.scanRing;
-    context.beginPath();
-    context.arc(tx, ty, 10, 0, Math.PI * 2);
-    context.stroke();
-    context.beginPath();
-    context.moveTo(tx - 16, ty);
-    context.lineTo(tx + 16, ty);
-    context.moveTo(tx, ty - 16);
-    context.lineTo(tx, ty + 16);
-    context.stroke();
+function drawRoute(ctx, world, camera, waypoint) {
+  if (!waypoint) return;
+  const ship = world.ship;
+  const x0 = ship.x - camera.x;
+  const y0 = ship.y - camera.y;
+  const x1 = waypoint.x - camera.x;
+  const y1 = waypoint.y - camera.y;
+  ctx.setLineDash([6, 6]);
+  ctx.strokeStyle = PALETTE.waypoint;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = PALETTE.waypoint;
+  ctx.beginPath();
+  ctx.arc(x1, y1, 9, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = PALETTE.waypoint;
+  ctx.beginPath();
+  ctx.arc(x1, y1, 3, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function bar(ctx, x, y, w, h, frac, color, label) {
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color;
+  ctx.fillRect(x + 1, y + 1, Math.max(0, (w - 2) * Math.max(0, Math.min(1, frac))), h - 2);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.hudSmall;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y - 9);
+}
+
+function drawHud(ctx, world) {
+  ctx.fillStyle = PALETTE.hudPanel;
+  ctx.fillRect(0, 0, VIEW_W, 58);
+  ctx.strokeStyle = PALETTE.hudBorder;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, 58.5);
+  ctx.lineTo(VIEW_W, 58.5);
+  ctx.stroke();
+
+  const ship = world.ship;
+  bar(ctx, 16, 30, 150, 12, ship.fuel / FUEL_MAX, PALETTE.fuel, `燃料 ${Math.ceil(ship.fuel)}`);
+  bar(ctx, 186, 30, 150, 12, ship.hull / HULL_MAX, ship.hull < 30 ? PALETTE.hullLow : PALETTE.hull, `船体 ${Math.ceil(ship.hull)}`);
+
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.hud;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const res = `矿石 ${world.ore}   晶体 ${world.crystal}   数据 ${world.data}`;
+  ctx.fillText(res, 360, 30);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.fillText(`星图 ${surveyedCount(world)}/${SITE_COUNT}`, 700, 30);
+  ctx.fillStyle = PALETTE.text;
+  ctx.textAlign = 'right';
+  ctx.fillText(`分数 ${world.score}`, 1010, 30);
+  ctx.fillText(`时间 ${formatTime(world.time)}`, 1230, 30);
+  ctx.textAlign = 'left';
+}
+
+function drawLog(ctx, world) {
+  const entries = world.log.slice(-6);
+  if (entries.length === 0) return;
+  const w = 330;
+  const h = 24 + entries.length * 20;
+  const x = VIEW_W - w - 12;
+  const y = 70;
+  ctx.fillStyle = PALETTE.hudPanel;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = PALETTE.hudBorder;
+  ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.hud;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('发现日志', x + 10, y + 13);
+  ctx.font = FONTS.log;
+  ctx.fillStyle = PALETTE.text;
+  entries.forEach((entry, i) => {
+    ctx.fillText(`${formatTime(entry.t)}  ${truncate(entry.text, 30)}`, x + 10, y + 36 + i * 20);
+  });
+}
+
+function drawMinimap(ctx, world, camera) {
+  const w = 200;
+  const h = 125;
+  const x = VIEW_W - w - 12;
+  const y = VIEW_H - h - 12;
+  const sx = w / WORLD_W;
+  const sy = h / WORLD_H;
+  ctx.fillStyle = PALETTE.minimapBg;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = PALETTE.hudBorder;
+  ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+  ctx.fillStyle = '#ffb347';
+  ctx.beginPath();
+  ctx.arc(x + SUN.x * sx, y + SUN.y * sy, 4, 0, Math.PI * 2);
+  ctx.fill();
+  for (const site of world.sites) {
+    ctx.fillStyle = site.surveyed ? PALETTE.gold : site.color;
+    ctx.beginPath();
+    ctx.arc(x + site.x * sx, y + site.y * sy, site.id === 'home' ? 4 : 3, 0, Math.PI * 2);
+    ctx.fill();
   }
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(x + world.ship.x * sx, y + world.ship.y * sy, 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + camera.x * sx, y + camera.y * sy, VIEW_W * sx, VIEW_H * sy);
+}
 
-  function drawHud(state, screen) {
-    context.fillStyle = 'rgba(5, 7, 15, 0.55)';
-    context.fillRect(0, 0, VIEW.width, 64);
-    bar(24, 34, 150, 10, state.ship.fuel / SHIP.fuelMax, PALETTE.fuel, fuelLabel(Math.round(state.ship.fuel)));
-    bar(198, 34, 150, 10, state.ship.hull / SHIP.hullMax, PALETTE.hull, hullLabel(Math.round(state.ship.hull)));
-    text(oreLabel(state.ore), 380, 44, 20, PALETTE.ore, 'left');
-    text(crystalLabel(state.crystal), 500, 44, 20, PALETTE.crystal, 'left');
-    text(dataLabel(state.data), 620, 44, 20, PALETTE.data, 'left');
-    text(chartLabel(`${state.charted}/${MISSION_TARGET}`), 760, 44, 20, PALETTE.gold, 'left');
-    text(scoreLabel(state.score), 920, 44, 20, PALETTE.text, 'left');
-    text(timeLabel(`⏱ ${Math.floor(state.elapsed / 60)}:${String(Math.floor(state.elapsed % 60)).padStart(2, '0')}`), VIEW.width - 24, 44, 20, PALETTE.text, 'right');
-    if (state.docked) text('停靠补给中 · 燃料与船体恢复中', VIEW.width / 2, 92, 16, PALETTE.fuel, 'center');
-    if (screen === SCREEN_PLAY) {
-      const site = state.nearestInRange;
-      if (site && !site.charted) text(`按 E 扫描「${site.name}」`, VIEW.width / 2, VIEW.height - 24, 18, PALETTE.gold, 'center');
-      else if (state.charted === MISSION_TARGET) text('星图已绘完：回航家园站停靠归档！', VIEW.width / 2, VIEW.height - 24, 18, PALETTE.gold, 'center');
-      else text('WASD / 方向键推进 · E 扫描 · 鼠标点击设航线 · P 暂停', VIEW.width / 2, VIEW.height - 24, 15, PALETTE.muted, 'center');
-    }
-  }
+function centerPanel(ctx, w, h) {
+  const x = (VIEW_W - w) / 2;
+  const y = (VIEW_H - h) / 2;
+  ctx.fillStyle = 'rgba(6, 10, 26, 0.92)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = PALETTE.gold;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
+  return { x, y };
+}
 
-  function drawLog(state) {
-    const x = VIEW.width - LOG_WIDTH - 16;
-    const y = 80;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, LOG_WIDTH, 34 + LOG_LINES * 22 + 10);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    context.strokeRect(x, y, LOG_WIDTH, 34 + LOG_LINES * 22 + 10);
-    text('发现日志', x + 14, y + 24, 16, PALETTE.text, 'left');
-    text(`${state.charted}/${MISSION_TARGET} 处已绘`, x + LOG_WIDTH - 14, y + 24, 13, PALETTE.gold, 'right');
-    const entries = state.log.slice(0, LOG_LINES);
-    for (let index = 0; index < entries.length; index += 1) {
-      const entry = entries[index];
-      const alpha = 1 - index * 0.13;
-      // The panel fits about 30 characters a line: cut longer entries, never let text run past it.
-      const line = `${entry.time}  ${entry.text}`;
-      const shown = line.length > 30 ? `${line.slice(0, 29)}…` : line;
-      context.globalAlpha = alpha;
-      text(shown, x + 14, y + 52 + index * 22, 13, index === 0 ? PALETTE.text : PALETTE.muted, 'left');
-      context.globalAlpha = 1;
-    }
-    if (entries.length === 0) text('尚无发现。飞向一颗行星，按 E 扫描。', x + 14, y + 52, 13, PALETTE.muted, 'left');
-  }
-
-  function drawMinimap(state) {
-    const x = VIEW.width - MAP.width - 16;
-    const y = VIEW.height - MAP.height - 16;
-    const scaleX = MAP.width / WORLD.width;
-    const scaleY = MAP.height / WORLD.height;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, MAP.width, MAP.height);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.strokeRect(x, y, MAP.width, MAP.height);
-    text('星图', x + 8, y + 16, 12, PALETTE.muted, 'left');
-    context.fillStyle = '#ffd682';
-    context.beginPath();
-    context.arc(x + state.sun.x * scaleX, y + state.sun.y * scaleY, 4, 0, Math.PI * 2);
-    context.fill();
-    for (const site of state.sites) {
-      context.fillStyle = site.charted ? PALETTE.gold : site.color;
-      context.beginPath();
-      context.arc(x + site.x * scaleX, y + site.y * scaleY, site.charted ? 4 : 3, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.fillStyle = '#ffffff';
-    context.beginPath();
-    context.arc(x + state.ship.x * scaleX, y + state.ship.y * scaleY, 3.5, 0, Math.PI * 2);
-    context.fill();
-    context.strokeStyle = 'rgba(255,255,255,0.6)';
-    context.beginPath();
-    context.arc(x + state.ship.x * scaleX, y + state.ship.y * scaleY, 6, 0, Math.PI * 2);
-    context.stroke();
-    // The camera's view, as a rectangle on the map.
-    context.strokeStyle = 'rgba(255,255,255,0.25)';
-    context.strokeRect(x + camera.x * scaleX, y + camera.y * scaleY, VIEW.width * scaleX, VIEW.height * scaleY);
-  }
-
-  function drawPanel(title, lines, prompt) {
-    const height = PANEL.top + lines.length * PANEL.line + PANEL.bottom;
-    const x = (VIEW.width - PANEL.width) / 2;
-    const y = (VIEW.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, PANEL.width, height);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    context.strokeRect(x, y, PANEL.width, height);
-    text(title, VIEW.width / 2, y + 78, 46, PALETTE.text, 'center');
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], VIEW.width / 2, y + PANEL.top + index * PANEL.line, 20, PALETTE.muted, 'center');
-    }
-    text(prompt, VIEW.width / 2, y + height - 38, 22, PALETTE.gold, 'center');
-  }
-
-  const TITLE_LINES = [
-    '驾驶勘测船，绘完七处星图，再回航归档。',
-    'WASD / 方向键推进 · E 扫描行星 · 鼠标点击设航线',
-    '燃料只够走半程：路过燃料舱补给，回站免费加满。',
-    '小行星带能采矿，也会撞坏船体。',
-    '',
+function drawTitle(ctx, best) {
+  ctx.fillStyle = 'rgba(4, 7, 18, 0.55)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const panel = centerPanel(ctx, 640, 460);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.title;
+  ctx.fillText('星图测绘者', VIEW_W / 2, panel.y + 62);
+  ctx.fillStyle = PALETTE.textDim;
+  ctx.font = FONTS.subtitle;
+  ctx.fillText('Starlight Cartographer', VIEW_W / 2, panel.y + 108);
+  const lines = [
+    '驾驶勘测船，绘完七处星图，再回航家园站归档。',
+    'WASD 或方向键推进，鼠标点击设航线，靠近地点按 E 扫描。',
+    '燃料只够走半程：捡漂流燃料舱，回站停靠免费加满。',
+    '掠过小行星带可采矿，撞上会损船体；船体归零任务失败。',
   ];
-  const PAUSED_LINES = ['星图等你回来。'];
-  const WIN_LINES = ['', '', ''];
-  const OVER_LINES = ['', '', ''];
-
-  /** Paint one frame: space, then the HUD, log and minimap, or a panel for the screen. */
-  function draw(state, screen, best) {
-    // The camera follows the ship and stays inside the world.
-    camera.x = Math.max(0, Math.min(WORLD.width - VIEW.width, state.ship.x - VIEW.width / 2));
-    camera.y = Math.max(0, Math.min(WORLD.height - VIEW.height, state.ship.y - VIEW.height / 2));
-
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    context.fillStyle = PALETTE.deep;
-    context.fillRect(0, 0, VIEW.width, VIEW.height);
-    drawNebulae();
-    drawStars(state);
-    drawSun(state);
-    drawPods(state);
-    for (let index = 0; index < state.sites.length; index += 1) drawSite(state.sites[index], index, state, screen !== SCREEN_TITLE);
-    drawAsteroids(state);
-    drawNavLine(state);
-    drawShip(state);
-    if (screen === SCREEN_TITLE) {
-      // Dim the field behind the title panel so no half-covered label shows through it.
-      context.fillStyle = 'rgba(5, 7, 15, 0.5)';
-      context.fillRect(0, 0, VIEW.width, VIEW.height);
-      TITLE_LINES[4] = best > 0 ? `最佳分数 ${best}` : '首次远航 · 祝好运';
-      drawPanel('星图测绘者', TITLE_LINES, '按 空格 或点击 开始');
-      return;
-    }
-    drawHud(state, screen);
-    drawLog(state);
-    drawMinimap(state);
-    if (screen === SCREEN_PAUSED) {
-      drawPanel('已暂停', PAUSED_LINES, '按 P 继续');
-    } else if (screen === SCREEN_OVER) {
-      OVER_LINES[0] = `分数 ${state.score} · 已绘 ${state.charted}/${MISSION_TARGET} 处`;
-      OVER_LINES[1] = `矿石 ${state.ore} · 晶体 ${state.crystal} · 数据 ${state.data}`;
-      OVER_LINES[2] = best > 0 ? `最佳分数 ${best}` : '';
-      drawPanel('船体损毁', OVER_LINES, '按 空格 或点击 再飞一次');
-    } else if (screen === SCREEN_WIN) {
-      WIN_LINES[0] = `七处星图全部归档 · 用时 ${Math.floor(state.elapsed / 60)}:${String(Math.floor(state.elapsed % 60)).padStart(2, '0')}`;
-      WIN_LINES[1] = `矿石 ${state.ore} · 晶体 ${state.crystal} · 数据 ${state.data}`;
-      WIN_LINES[2] = `分数 ${state.score}${best > 0 ? ` · 最佳 ${best}` : ''}`;
-      drawPanel('任务完成', WIN_LINES, '按 空格 或点击 再飞一次');
-    }
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.body;
+  lines.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, panel.y + 168 + i * 32));
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.subtitle;
+  ctx.fillText('按空格开始', VIEW_W / 2, panel.y + 330);
+  if (best > 0) {
+    ctx.fillStyle = PALETTE.textDim;
+    ctx.font = FONTS.body;
+    ctx.fillText(`最佳分数 ${best}`, VIEW_W / 2, panel.y + 372);
   }
+  ctx.fillStyle = PALETTE.textDim;
+  ctx.font = FONTS.hudSmall;
+  ctx.fillText('P 暂停 · 画布配有中文标签与状态播报', VIEW_W / 2, panel.y + 414);
+}
 
-  /**
-   * A click's screen position as a world position, or null when the click fell outside the
-   * 1280x720 view. The canvas fills the window, so client coordinates map straight through
-   * the view transform and the camera.
-   */
-  function screenToWorld(clientX, clientY) {
-    const logicalX = (clientX - view.x) / view.scale;
-    const logicalY = (clientY - view.y) / view.scale;
-    if (logicalX < 0 || logicalX > VIEW.width || logicalY < 0 || logicalY > VIEW.height) return null;
-    return { x: logicalX + camera.x, y: logicalY + camera.y };
+function drawPaused(ctx) {
+  ctx.fillStyle = 'rgba(4, 7, 18, 0.6)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const panel = centerPanel(ctx, 420, 200);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.panelTitle;
+  ctx.fillText('已暂停', VIEW_W / 2, panel.y + 70);
+  ctx.fillStyle = PALETTE.textDim;
+  ctx.font = FONTS.body;
+  ctx.fillText('按 P 或 Esc 继续', VIEW_W / 2, panel.y + 130);
+}
+
+function drawWon(ctx, world, best) {
+  ctx.fillStyle = 'rgba(4, 7, 18, 0.6)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const panel = centerPanel(ctx, 560, 400);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.panelTitle;
+  ctx.fillText('任务完成', VIEW_W / 2, panel.y + 58);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.body;
+  const resourcePoints = (world.ore + world.crystal + world.data) * 10;
+  const foundPoints = (surveyedCount(world) - 1) * 100;
+  const lines = [
+    `星图七处全部绘入，用时 ${formatTime(world.time)}`,
+    `资源分 ${resourcePoints}（矿石 ${world.ore} · 晶体 ${world.crystal} · 数据 ${world.data}）`,
+    `发现分 ${foundPoints} · 时间奖励 ${world.timeBonus}`,
+    `总分 ${world.score}   最佳 ${Math.max(best, world.score)}`,
+  ];
+  lines.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, panel.y + 124 + i * 36));
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.subtitle;
+  ctx.fillText('按空格重开', VIEW_W / 2, panel.y + 300);
+}
+
+function drawLost(ctx, world, best) {
+  ctx.fillStyle = 'rgba(20, 4, 6, 0.6)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const panel = centerPanel(ctx, 520, 340);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ff6b5e';
+  ctx.font = FONTS.panelTitle;
+  ctx.fillText('船体损毁', VIEW_W / 2, panel.y + 58);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = FONTS.body;
+  ctx.fillText(`任务失败 · 已绘 ${surveyedCount(world)}/${SITE_COUNT} 处 · 分数 ${world.score}`, VIEW_W / 2, panel.y + 124);
+  if (best > 0) ctx.fillText(`最佳分数 ${best}`, VIEW_W / 2, panel.y + 168);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = FONTS.subtitle;
+  ctx.fillText('按空格重开', VIEW_W / 2, panel.y + 240);
+}
+
+// 主绘制入口：screen 为 title / playing / paused / won / lost
+export function drawGame(ctx, world, screen, camera, waypoint, best) {
+  const time = world.time;
+  drawBackground(ctx, camera);
+  drawSun(ctx, camera, time);
+  world.sites.forEach((site, i) => drawSite(ctx, site, i, camera, time));
+  for (const pod of world.pods) drawPod(ctx, pod, camera, time);
+  for (const ast of world.asteroids) drawAsteroid(ctx, ast, camera, time);
+  drawRoute(ctx, world, camera, waypoint);
+  drawShip(ctx, world, camera, time);
+  if (screen === 'title') {
+    drawTitle(ctx, best);
+    return;
   }
-
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw, screenToWorld };
+  drawHud(ctx, world);
+  drawLog(ctx, world);
+  drawMinimap(ctx, world, camera);
+  if (screen === 'paused') drawPaused(ctx);
+  else if (screen === 'won') drawWon(ctx, world, best);
+  else if (screen === 'lost') drawLost(ctx, world, best);
 }

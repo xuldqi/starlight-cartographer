@@ -1,33 +1,15 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The
-// game moves between five screens: title, play, paused, game over and mission complete.
-//
-// ?seed=N fixes the system's pattern. ?shot=start|play|survey|end (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets window.__shotReady for a
-// screenshot.
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER, EVENT_SCAN, EVENT_WIN } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, ACTION_SCAN, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
-import { stageShot } from './shots.js';
+// 启动与主循环：固定步长累积、五屏切换、最佳分数读写、读屏播报、截图模式分支。
+import { VIEW_W, VIEW_H, STEP, SHIP_ACCEL } from './config.js';
+import { createWorld, stepWorld, surveyedCount } from './world.js';
+import { createInput } from './input.js';
+import { drawGame, computeCamera, screenToWorld } from './render.js';
+import { runShotSim, SHOT_DURATIONS } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+const BEST_KEY = 'starlight-cartographer-best';
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-function readBest() {
+function loadBest() {
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+    return Number(localStorage.getItem(BEST_KEY)) || 0;
   } catch {
     return 0;
   }
@@ -35,116 +17,179 @@ function readBest() {
 
 function saveBest(value) {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
+    localStorage.setItem(BEST_KEY, String(value));
   } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+    // 无痕或文件协议下本地存储不可用：最佳分数只记本局
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  world.state.nearestInRange = world.nearestSiteInRange();
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+function randomSeed() {
+  return (Date.now() % 2147483647) >>> 0;
 }
 
-function runGame() {
+function boot() {
+  const canvas = document.getElementById('game');
+  const statusEl = document.getElementById('status');
+  const ctx = canvas.getContext('2d');
+  const params = new URLSearchParams(location.search);
+  const shot = params.get('shot');
+  const seed = Number(params.get('seed')) || 7;
+
   const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+  let best = loadBest();
+  let world = createWorld(shot ? seed : randomSeed());
+  let screen = 'title';
+  let waypoint = null;
+  let camera = computeCamera(world.ship);
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+  function announce(text) {
+    if (statusEl) statusEl.textContent = text;
   }
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Chart all seven sites, then dock at Haven Station.');
-  }
-
-  function endGame(won) {
-    screen = won ? SCREEN_WIN : SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+  function handleEvents(events) {
+    if (events.scanned) announce(`已绘入星图：${events.scanned.name}。星图 ${surveyedCount(world)}/7。`);
+    else if (events.mined) announce('小行星带采矿，矿石加 6。');
+    else if (events.pod) announce('拾取漂流燃料舱，燃料加 40。');
+    else if (events.hit) announce(`撞上小行星，船体受损，剩余 ${Math.ceil(world.ship.hull)}。`);
+    if (events.won) {
+      screen = 'won';
+      if (world.score > best) {
+        best = world.score;
+        saveBest(best);
+      }
+      announce(`任务完成，总分 ${world.score}。`);
+    } else if (events.lost) {
+      screen = 'lost';
+      announce('船体损毁，任务失败。');
     }
-    announce(won ? `Mission complete. Score ${world.state.score}.` : `Ship lost. Score ${world.state.score}.`);
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    const click = input.takeNavClick();
-    if (click !== null && click.screen && screen === SCREEN_PLAY) {
-      const target = renderer.screenToWorld(click.x, click.y);
-      if (target !== null) {
-        world.state.navTarget = target;
-        input.clearNav();
+  // 鼠标航线：按期望速度飞向目标并随接近减速
+  function waypointInput() {
+    const dx = waypoint.x - world.ship.x;
+    const dy = waypoint.y - world.ship.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 24) {
+      waypoint = null;
+      return { ax: 0, ay: 0 };
+    }
+    const desired = Math.min(300, dist * 1.2);
+    const dvx = (dx / dist) * desired;
+    const dvy = (dy / dist) * desired;
+    const clamp = (v) => Math.max(-1, Math.min(1, v));
+    return {
+      ax: clamp((dvx - world.ship.vx) / SHIP_ACCEL),
+      ay: clamp((dvy - world.ship.vy) / SHIP_ACCEL),
+    };
+  }
+
+  function stepPlaying() {
+    const thrust = input.thrustVector();
+    if (input.hasThrust()) waypoint = null;
+    let ax = thrust.x;
+    let ay = thrust.y;
+    if (waypoint && !input.hasThrust()) {
+      const auto = waypointInput();
+      ax = auto.ax;
+      ay = auto.ay;
+    }
+    const events = stepWorld(world, { ax, ay, scan: input.takeScan() }, STEP);
+    handleEvents(events);
+  }
+
+  function frame() {
+    if (screen === 'playing') {
+      if (input.takePause()) {
+        screen = 'paused';
+        announce('已暂停。');
+      }
+      const click = input.takeClick();
+      if (click) {
+        waypoint = screenToWorld(click.x, click.y, camera);
+        announce('已设航线。');
+      }
+      stepPlaying();
+      if (screen === 'playing' && world.status !== 'playing') {
+        screen = world.status === 'won' ? 'won' : 'lost';
+      }
+    } else if (screen === 'title') {
+      if (input.takeConfirm()) {
+        world = createWorld(randomSeed());
+        waypoint = null;
+        screen = 'playing';
+        announce('勘测开始。');
+      }
+    } else if (screen === 'paused') {
+      if (input.takePause() || input.takeConfirm()) {
+        screen = 'playing';
+        announce('继续勘测。');
+      }
+    } else if (screen === 'won' || screen === 'lost') {
+      if (input.takeConfirm()) {
+        world = createWorld(randomSeed());
+        waypoint = null;
+        screen = 'title';
+        announce('回到标题屏。');
       }
     }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER || screen === SCREEN_WIN)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    } else if (actions & ACTION_SCAN && screen === SCREEN_PLAY) {
-      const events = world.scan();
-      if (events & EVENT_SCAN) announce('Site charted.');
-    }
+    camera = computeCamera(world.ship);
+    drawGame(ctx, world, screen, camera, waypoint, best);
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { x: 0, y: 0 });
-      return;
-    }
-    const events = world.step(STEP, input.thrust());
-    if (events & EVENT_WIN) endGame(true);
-    else if (events & EVENT_OVER) endGame(false);
-    else if (events & EVENT_HIT) announce(world.state.ship.hull <= 25 ? 'Hull critical.' : 'Asteroid hit.');
-    else if (events & EVENT_SCAN) announce('Site charted.');
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
+  // ---- 截图模式：按地址参数跑场景，画两遍后置 __shotReady ----
+  if (shot && shot in SHOT_DURATIONS) {
+    if (shot === 'start') {
+      screen = 'title';
     } else {
-      accumulator = 0;
+      runShotSim(world, shot);
+      screen = world.status === 'won' ? 'won' : world.status === 'lost' ? 'lost' : 'playing';
+      if (world.status === 'won' && world.score > best) {
+        best = world.score;
+        saveBest(best);
+      }
     }
-    world.state.nearestInRange = world.nearestSiteInRange();
-    renderer.draw(world.state, screen, best);
+    let draws = 0;
+    const shotFrame = () => {
+      camera = computeCamera(world.ship);
+      drawGame(ctx, world, screen, camera, null, best);
+      draws++;
+      if (draws >= 2) {
+        window.__shotReady = true;
+        return;
+      }
+      requestAnimationFrame(shotFrame);
+    };
+    requestAnimationFrame(shotFrame);
+    return;
   }
 
-  // Leaving the tab pauses a running game rather than letting the ship drift unseen.
+  // ---- 正常游玩：固定步长累积，与显示帧率无关 ----
+  let last = performance.now();
+  let acc = 0;
+  function loop(now) {
+    const elapsed = Math.min(0.25, (now - last) / 1000);
+    last = now;
+    acc += elapsed;
+    let steps = 0;
+    while (acc >= STEP && steps < 5) {
+      frame();
+      acc -= STEP;
+      steps++;
+    }
+    if (steps === 5) acc = 0;
+    requestAnimationFrame(loop);
+  }
+
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+    if (document.hidden && screen === 'playing') {
+      screen = 'paused';
+      input.releaseAll();
+      announce('已暂停。');
     }
   });
 
-  announce('Starlight Cartographer. Press Space or click to start.');
-  requestAnimationFrame(frame);
+  announce('星图测绘者标题屏，按空格开始。');
+  requestAnimationFrame(loop);
 }
 
-if (shot) runShot(shot);
-else runGame();
+boot();
