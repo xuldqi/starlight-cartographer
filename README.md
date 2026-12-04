@@ -38,6 +38,6 @@ node serve.ts        # 打开 http://localhost:8080
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts   # 写出 dossier.json
 ```
 
-## ⚠️ 重要：开赛前构建，须在窗口内重建
+## 构建说明
 
-本作品在开赛（2026-12-04 20:00 CST）前构建。按 `thinking_in_window` 规则，**开赛后必须另起新 session 重建 / 重新打包才能提交**——本目录的构建产物与 bundle 均不可直接用于提交，提交前请在开赛后的新 session 里重做。
+本作品在比赛窗口内（2026-12-04 20:00 CST 开赛后）重建：全部源码由本次会话亲手重写，截图为同代码、同种子（seed=7）的确定性实机渲染。
